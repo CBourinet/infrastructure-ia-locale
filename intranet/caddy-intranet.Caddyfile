@@ -1,0 +1,28 @@
+# A AJOUTER au Caddyfile du Caddy existant (/root/ai-data/Caddyfile). Ne remplace rien.
+intranet.exemple.fr {
+	encode gzip
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		Permissions-Policy "camera=(), microphone=(), geolocation=()"
+		-Server
+	}
+	request_body { max_size 12MB }
+	reverse_proxy web:3001
+}
+
+api.exemple.fr {
+	encode gzip
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		-Server
+	}
+	# L'API d'administration GoTrue n'est jamais exposee a Internet
+	@admin path /auth/v1/admin /auth/v1/admin/*
+	respond @admin 403
+	request_body { max_size 12MB }
+	reverse_proxy kong:8000
+}

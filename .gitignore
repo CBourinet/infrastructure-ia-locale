@@ -1,3 +1,4 @@
 secrets/
 deploy/.env
 deploy/storage/
+intranet/.env

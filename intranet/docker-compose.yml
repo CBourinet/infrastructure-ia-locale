@@ -1,0 +1,219 @@
+# Stack "intranet" — plateforme AEPC Nouvelle-Aquitaine
+# Projet Docker SEPARE du projet "root" (AnythingLLM / Hermes / Caddy) : aucun service partage hors reverse proxy.
+name: intranet
+
+x-hardened: &hardened
+  restart: unless-stopped
+  security_opt: ["no-new-privileges:true"]
+  cap_drop: [ALL]
+  logging:
+    driver: json-file
+    options: { max-size: "10m", max-file: "3" }
+
+networks:
+  # Rejoint par le Caddy existant. internal = aucun acces sortant depuis ce reseau.
+  edge:
+    name: intranet-edge
+    internal: true
+  # web <-> kong uniquement (la web app n'atteint jamais la base)
+  api:
+    internal: true
+  # couche donnees : db, auth, rest, storage, kong. Aucune sortie internet.
+  data:
+    internal: true
+  # web <-> gotenberg uniquement
+  pdf:
+    internal: true
+  # seuls web (Opper) et auth (SMTP) ont une sortie internet
+  egress: {}
+
+volumes:
+  db_data:
+  storage_data:
+
+services:
+  # ---------- Couche presentation / SSR ----------
+  web:
+    <<: *hardened
+    build:
+      context: ${APP_SRC:?chemin du depot applicatif}
+      dockerfile: ${PWD}/web/Dockerfile
+      args:
+        VITE_SUPABASE_URL: https://${API_DOMAIN}
+        VITE_SUPABASE_PUBLISHABLE_KEY: ${ANON_KEY}
+        VITE_SUPABASE_PROJECT_ID: ${SUPABASE_PROJECT_ID:-aepc-prod}
+    image: intranet-web:local
+    read_only: true
+    tmpfs: ["/tmp"]
+    environment:
+      NODE_ENV: production
+      HOST: 0.0.0.0
+      PORT: "3001"
+      # appels serveur -> Kong par le reseau interne (pas de boucle via Internet)
+      SUPABASE_URL: http://kong:8000
+      SUPABASE_PUBLISHABLE_KEY: ${ANON_KEY}
+      SUPABASE_PROJECT_ID: ${SUPABASE_PROJECT_ID:-aepc-prod}
+      SUPABASE_SERVICE_ROLE_KEY: ${SERVICE_ROLE_KEY}
+      OPPER_API_KEY: ${OPPER_API_KEY}
+      GOTENBERG_URL: http://gotenberg:3000
+    networks: [edge, api, pdf, egress]
+    depends_on:
+      kong: { condition: service_started }
+
+  # ---------- Couche conversion documents ----------
+  gotenberg:
+    <<: *hardened
+    image: gotenberg/gotenberg:8
+    read_only: true
+    tmpfs: ["/tmp"]
+    networks: [pdf]       # aucune sortie internet : un document piege ne peut rien exfiltrer
+
+  # ---------- Couche passerelle API ----------
+  kong:
+    <<: *hardened
+    image: kong:2.8.1
+    read_only: true
+    tmpfs: ["/tmp", "/home/kong"]
+    entrypoint: >
+      bash -c 'eval "echo \"$$(cat /etc/kong-template/kong.yml)\"" > /home/kong/kong.yml && /docker-entrypoint.sh kong docker-start'
+    environment:
+      KONG_DATABASE: "off"
+      KONG_DECLARATIVE_CONFIG: /home/kong/kong.yml
+      KONG_DNS_ORDER: LAST,A,CNAME
+      KONG_PLUGINS: request-transformer,cors,key-auth,acl
+      KONG_NGINX_PROXY_PROXY_BUFFER_SIZE: 160k
+      KONG_NGINX_PROXY_PROXY_BUFFERS: 64 160k
+      KONG_PROXY_LISTEN: 0.0.0.0:8000
+      KONG_ADMIN_LISTEN: "off"          # API d'admin Kong desactivee
+      SUPABASE_ANON_KEY: ${ANON_KEY}
+      SUPABASE_SERVICE_KEY: ${SERVICE_ROLE_KEY}
+      CORS_ORIGIN: https://${INTRANET_DOMAIN}
+    volumes:
+      - ./kong/kong.yml:/etc/kong-template/kong.yml:ro
+    networks: [edge, api, data]
+    depends_on: [auth, rest, storage]
+
+  # ---------- Couche services Supabase ----------
+  auth:
+    <<: *hardened
+    image: supabase/gotrue:v2.158.1
+    read_only: true
+    environment:
+      GOTRUE_API_HOST: 0.0.0.0
+      GOTRUE_API_PORT: "9999"
+      API_EXTERNAL_URL: https://${API_DOMAIN}
+      GOTRUE_DB_DRIVER: postgres
+      GOTRUE_DB_DATABASE_URL: postgres://supabase_auth_admin:${POSTGRES_PASSWORD}@db:5432/postgres
+      GOTRUE_SITE_URL: https://${INTRANET_DOMAIN}
+      GOTRUE_URI_ALLOW_LIST: https://${INTRANET_DOMAIN}/**
+      GOTRUE_DISABLE_SIGNUP: "true"              # invitations par un administrateur uniquement
+      GOTRUE_JWT_ADMIN_ROLES: service_role
+      GOTRUE_JWT_AUD: authenticated
+      GOTRUE_JWT_DEFAULT_GROUP_NAME: authenticated
+      GOTRUE_JWT_EXP: "3600"
+      GOTRUE_JWT_SECRET: ${JWT_SECRET}
+      GOTRUE_EXTERNAL_EMAIL_ENABLED: "true"
+      GOTRUE_MAILER_AUTOCONFIRM: "false"         # confirmation e-mail obligatoire
+      GOTRUE_MFA_TOTP_ENROLL_ENABLED: "true"
+      GOTRUE_MFA_TOTP_VERIFY_ENABLED: "true"
+      GOTRUE_SMTP_HOST: ${SMTP_HOST}
+      GOTRUE_SMTP_PORT: ${SMTP_PORT}
+      GOTRUE_SMTP_USER: ${SMTP_USER}
+      GOTRUE_SMTP_PASS: ${SMTP_PASS}
+      GOTRUE_SMTP_ADMIN_EMAIL: ${SMTP_ADMIN_EMAIL}
+      GOTRUE_SMTP_SENDER_NAME: Intranet AEPC
+      GOTRUE_MAILER_URLPATHS_INVITE: /auth/v1/verify
+      GOTRUE_MAILER_URLPATHS_CONFIRMATION: /auth/v1/verify
+      GOTRUE_MAILER_URLPATHS_RECOVERY: /auth/v1/verify
+      GOTRUE_MAILER_URLPATHS_EMAIL_CHANGE: /auth/v1/verify
+    networks: [data, egress]       # egress : SMTP uniquement
+    depends_on:
+      db: { condition: service_healthy }
+
+  rest:
+    <<: *hardened
+    image: postgrest/postgrest:v12.2.0
+    read_only: true
+    environment:
+      PGRST_DB_URI: postgres://authenticator:${POSTGRES_PASSWORD}@db:5432/postgres
+      PGRST_DB_SCHEMAS: public,storage
+      PGRST_DB_ANON_ROLE: anon
+      PGRST_JWT_SECRET: ${JWT_SECRET}
+      PGRST_DB_USE_LEGACY_GUCS: "false"
+      PGRST_APP_SETTINGS_JWT_SECRET: ${JWT_SECRET}
+      PGRST_APP_SETTINGS_JWT_EXP: "3600"
+    command: ["postgrest"]
+    networks: [data]
+    depends_on:
+      db: { condition: service_healthy }
+
+  storage:
+    <<: *hardened
+    image: supabase/storage-api:v1.11.13
+    read_only: true
+    tmpfs: ["/tmp"]
+    environment:
+      ANON_KEY: ${ANON_KEY}
+      SERVICE_KEY: ${SERVICE_ROLE_KEY}
+      POSTGREST_URL: http://rest:3000
+      PGRST_JWT_SECRET: ${JWT_SECRET}
+      DATABASE_URL: postgres://supabase_storage_admin:${POSTGRES_PASSWORD}@db:5432/postgres
+      FILE_SIZE_LIMIT: "10485760"        # 10 Mo (CV)
+      STORAGE_BACKEND: file
+      FILE_STORAGE_BACKEND_PATH: /var/lib/storage
+      TENANT_ID: aepc
+      REGION: local
+      GLOBAL_S3_BUCKET: stub
+      ENABLE_IMAGE_TRANSFORMATION: "false"
+    volumes:
+      - storage_data:/var/lib/storage
+    networks: [data]
+    depends_on:
+      db: { condition: service_healthy }
+      rest: { condition: service_started }
+
+  # ---------- Couche donnees ----------
+  db:
+    image: supabase/postgres:15.8.1.060
+    restart: unless-stopped
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID]   # requis par l'entrypoint Postgres
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+    environment:
+      POSTGRES_HOST: /var/run/postgresql
+      PGPORT: "5432"
+      POSTGRES_PORT: "5432"
+      PGPASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      PGDATABASE: postgres
+      POSTGRES_DB: postgres
+      JWT_SECRET: ${JWT_SECRET}
+      JWT_EXP: "3600"
+    volumes:
+      - db_data:/var/lib/postgresql/data
+      - ./db-init/99-roles-jwt.sql:/docker-entrypoint-initdb.d/init-scripts/99-roles-jwt.sql:ro
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "postgres", "-h", "localhost"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks: [data]        # jamais publie sur l'hote
+
+  # ---------- Outil ponctuel : migrations SQL (docker compose --profile tools run --rm migrate) ----------
+  migrate:
+    profiles: [tools]
+    image: postgres:15-alpine
+    restart: "no"
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    environment:
+      PGPASSWORD: ${POSTGRES_PASSWORD}
+    volumes:
+      - ${APP_SRC}/drizzle/migrations:/migrations:ro
+    entrypoint: ["sh", "-c", "for f in $$(ls /migrations/*.sql | sort); do echo \"Applying $$f\"; psql -h db -U postgres -d postgres -v ON_ERROR_STOP=1 -f \"$$f\" || exit 1; done"]
+    networks: [data]
+    depends_on:
+      db: { condition: service_healthy }
